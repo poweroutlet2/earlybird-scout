@@ -1,0 +1,35 @@
+[
+  {
+    "id": "6ed76ce8-4156-4b60-b120-403538bd66cd",
+    "text": "Administrative Business Partner",
+    "hostedUrl": "https://jobs.lever.co/palantir/6ed76ce8-4156-4b60-b120-403538bd66cd",
+    "applyUrl": "https://jobs.lever.co/palantir/6ed76ce8-4156-4b60-b120-403538bd66cd/apply",
+    "createdAt": 1786469891368,
+    "country": "SG",
+    "workplaceType": "hybrid",
+    "categories": {
+      "commitment": "Full-time",
+      "location": "Singapore, Singapore",
+      "team": "Administrative"
+    },
+    "descriptionPlain": "Support the administrative team.",
+    "salaryRange": null,
+    "salary": null
+  },
+  {
+    "id": "aaaa1ce8-4156-4b60-b120-403538bd66cd",
+    "text": "Remote Infrastructure Engineer",
+    "hostedUrl": "https://jobs.lever.co/palantir/aaaa1ce8-4156-4b60-b120-403538bd66cd",
+    "createdAt": 1786383491368,
+    "country": "US",
+    "workplaceType": "remote",
+    "categories": { "location": "Remote" },
+    "description": "<p>Own infrastructure.</p>",
+    "salaryRange": {
+      "minRate": 60,
+      "maxRate": 80,
+      "rateInterval": "per hour",
+      "currency": "USD"
+    }
+  }
+]

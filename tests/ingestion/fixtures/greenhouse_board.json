@@ -1,0 +1,24 @@
+{
+  "jobs": [
+    {
+      "id": 8172508,
+      "title": "Abuse Investigator",
+      "absolute_url": "https://stripe.com/jobs/search?gh_jid=8172508",
+      "first_published": "2026-09-03T13:32:53-04:00",
+      "updated_at": "2026-09-25T16:45:00-04:00",
+      "company_name": "Stripe",
+      "location": { "name": "Dublin" },
+      "content": "<p>Investigate <b>abuse</b> reports.</p>"
+    },
+    {
+      "id": 8172601,
+      "title": "Remote Support Engineer",
+      "absolute_url": "https://boards.greenhouse.io/acme/jobs/8172601",
+      "first_published": "2026-09-10T09:00:00+00:00",
+      "updated_at": "2026-09-24T09:00:00+00:00",
+      "company_name": "Acme",
+      "location": { "name": "Remote" },
+      "content": "<div>Support customers remotely.</div>"
+    }
+  ]
+}

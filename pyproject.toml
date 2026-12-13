@@ -1,0 +1,55 @@
+[project]
+name = "earlybird-scout"
+version = "0.1.0"
+description = "Agent-native ATS job board ingestion and semantic resume-to-job matching engine"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11,<4.0"
+dependencies = [
+    "alembic>=1.14.1,<2.0.0",
+    "beautifulsoup4>=4.13.3,<5.0.0",
+    "mcp>=1.0.0,<2.0.0",
+    "numpy>=1.26,<3.0",
+    "pandas>=2.1.4,<3.0.0",
+    "psycopg2-binary>=2.9.10,<3.0.0",
+    "python-dateutil>=2.8.2,<3.0.0",
+    "python-dotenv>=1.0.1,<2.0.0",
+    "python-jobspy>=1.1.79,<2.0.0",
+    "requests>=2.31.0,<3.0.0",
+    "sqlalchemy>=2.0.41,<2.1.0",
+]
+
+[project.optional-dependencies]
+ui = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+]
+
+[project.scripts]
+earlybird-scout = "earlybird_scout.cli:main"
+earlybird-scout-mcp = "earlybird_scout.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "fastapi>=0.115.0,<1.0.0",
+    "httpx>=0.28.0,<1.0.0",
+    "pytest>=8.3.5,<9.0.0",
+    "ruff>=0.14.6",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+addopts = "-v"
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["F", "E9"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["earlybird_scout*"]

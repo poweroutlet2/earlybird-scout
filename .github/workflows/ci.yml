@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: scout
+          POSTGRES_PASSWORD: scout
+          POSTGRES_DB: earlybird_scout
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: SQLite migrations and tests
+        env:
+          DATABASE_URL: sqlite:///tmp_ci_scout.db
+          PYTHON_DOTENV_DISABLED: "1"
+        run: |
+          uv run alembic upgrade head
+          uv run pytest -q tests/test_sqlite_cli_mcp.py tests/ui/test_ui.py tests/ingestion/test_jobspy.py
+      - name: PostgreSQL migrations and full test suite
+        env:
+          DATABASE_URL: postgresql://scout:scout@localhost:5432/earlybird_scout
+          PYTHON_DOTENV_DISABLED: "1"
+        run: |
+          uv run alembic upgrade head
+          uv run pytest -q

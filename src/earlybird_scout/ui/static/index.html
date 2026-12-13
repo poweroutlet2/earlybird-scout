@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Earlybird Scout — Local ATS Ingestion &amp; Semantic Matcher</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 1.5rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 1.25rem; letter-spacing: -0.01em; }
+    .stats { display: flex; gap: 1.25rem; font-size: 0.9rem; color: var(--muted); }
+    .stats strong { color: var(--text); }
+    nav {
+      display: flex;
+      gap: 0.5rem;
+      padding: 0.75rem 1.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    nav button {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 0.45rem 0.9rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+    nav button.active {
+      background: var(--panel);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    main { max-width: 1120px; margin: 0 auto; padding: 1.5rem; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.75rem; }
+    input, select, textarea {
+      width: 100%;
+      background: #0b1220;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.5rem 0.65rem;
+      font: inherit;
+    }
+    textarea { min-height: 110px; resize: vertical; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 0.25rem; }
+    button.primary {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      padding: 0.5rem 1rem;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.ghost {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 0.35rem 0.7rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    button.ghost.active { border-color: var(--accent); color: var(--accent); }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: #0b1220;
+      border: 1px solid var(--border);
+    }
+    .badge.good { color: var(--green); border-color: #065f46; }
+    .badge.mid { color: var(--amber); border-color: #78350f; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .hidden { display: none; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Earlybird Scout</h1>
+    <div class="stats" id="stats">Loading stats...</div>
+  </header>
+
+  <nav>
+    <button class="active" data-tab="matches">Matches</button>
+    <button data-tab="profiles">Search Profiles</button>
+    <button data-tab="boards">ATS Boards</button>
+  </nav>
+
+  <main>
+    <section id="tab-matches">
+      <div class="card">
+        <div class="grid">
+          <div>
+            <label for="f-profile">Profile</label>
+            <select id="f-profile"><option value="">All profiles</option></select>
+          </div>
+          <div>
+            <label for="f-action">Status</label>
+            <select id="f-action">
+              <option value="">All</option>
+              <option value="unreviewed">Unreviewed</option>
+              <option value="saved">Saved</option>
+              <option value="applied">Applied</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+          </div>
+          <div>
+            <label for="f-min-score">Min Score (0-1)</label>
+            <input id="f-min-score" type="number" step="0.05" min="0" max="1" placeholder="0.50" />
+          </div>
+          <div>
+            <label for="f-q">Search</label>
+            <input id="f-q" type="text" placeholder="Title or company..." />
+          </div>
+        </div>
+        <div class="row" style="margin-top:0.75rem;">
+          <button class="primary" id="btn-filter">Filter</button>
+          <span class="muted" id="matches-count"></span>
+        </div>
+      </div>
+      <div id="matches-list"></div>
+    </section>
+
+    <section id="tab-profiles" class="hidden">
+      <div class="card">
+        <h3 style="margin-top:0;">Create Search Profile</h3>
+        <form id="profile-form">
+          <div class="grid">
+            <div><label>Name</label><input name="name" required placeholder="Backend / Data Infra" /></div>
+            <div><label>Target Job Title</label><input name="job_title" required placeholder="Software Engineer" /></div>
+            <div><label>Exclude Keywords (CSV)</label><input name="exclude" placeholder="Staff, Intern" /></div>
+            <div>
+              <label>Remote OK</label>
+              <select name="remote_ok"><option value="true">Yes</option><option value="false">No</option></select>
+            </div>
+          </div>
+          <div style="margin-top:0.75rem;">
+            <label>Resume Text</label>
+            <textarea name="resume_text" placeholder="Paste plain-text resume for semantic matching..."></textarea>
+          </div>
+          <div style="margin-top:0.75rem;">
+            <button type="submit" class="primary">Save Profile</button>
+          </div>
+        </form>
+      </div>
+      <div id="profiles-list"></div>
+    </section>
+
+    <section id="tab-boards" class="hidden">
+      <div class="card">
+        <h3 style="margin-top:0;">Add Company Careers Link (Greenhouse / Lever / Ashby)</h3>
+        <form id="board-form" class="grid">
+          <div style="grid-column: span 2;">
+            <label>Careers Board URL</label>
+            <input name="url" type="url" required placeholder="https://boards.greenhouse.io/databricks or https://jobs.ashbyhq.com/clickhouse" />
+          </div>
+          <div><label>Company Name (optional)</label><input name="company_name" placeholder="Auto-detected if blank" /></div>
+          <div style="align-self:end;"><button type="submit" class="primary">Add Board</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <table>
+          <thead><tr><th>Company</th><th>Provider</th><th>Token</th><th>Open Jobs</th><th>Last Polled</th></tr></thead>
+          <tbody id="boards-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const api = async (url, opts = {}) => {
+      const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
+      if (!res.ok) throw new Error(await res.text());
+      return res.status === 204 ? null : res.json();
+    };
+
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+
+    document.querySelectorAll("nav button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("nav button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        ["matches", "profiles", "boards"].forEach((t) => {
+          document.getElementById(`tab-${t}`).classList.toggle("hidden", t !== tab);
+        });
+      });
+    });
+
+    async function loadStats() {
+      const s = await api("/api/stats");
+      document.getElementById("stats").innerHTML =
+        `<span>Boards: <strong>${s.active_boards}</strong></span>` +
+        `<span>Open Jobs: <strong>${s.open_postings}</strong></span>` +
+        `<span>Profiles: <strong>${s.active_profiles}</strong></span>` +
+        `<span>Matches: <strong>${s.total_matches}</strong></span>`;
+    }
+
+    async function loadProfiles() {
+      const profiles = await api("/api/profiles");
+      const sel = document.getElementById("f-profile");
+      sel.innerHTML = `<option value="">All profiles</option>` +
+        profiles.map((p) => `<option value="${p.id}">${esc(p.name)} (${esc(p.job_title)})</option>`).join("");
+      document.getElementById("profiles-list").innerHTML = profiles.map((p) => `
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <div><strong>${esc(p.name)}</strong> — <span class="muted">${esc(p.job_title)}</span></div>
+            <button class="ghost" onclick="deleteProfile(${p.id})">Delete</button>
+          </div>
+          <div class="muted" style="margin-top:0.35rem;">
+            Remote: ${p.remote_ok ? "Yes" : "No"} | Active: ${p.active ? "Yes" : "No"}
+          </div>
+        </div>
+      `).join("") || `<div class="card muted">No search profiles yet.</div>`;
+    }
+
+    async function deleteProfile(id) {
+      await api(`/api/profiles/${id}`, { method: "DELETE" });
+      await Promise.all([loadStats(), loadProfiles(), loadMatches()]);
+    }
+
+    async function loadMatches() {
+      const params = new URLSearchParams();
+      const pid = document.getElementById("f-profile").value;
+      const act = document.getElementById("f-action").value;
+      const min = document.getElementById("f-min-score").value;
+      const q = document.getElementById("f-q").value.trim();
+      if (pid) params.set("profile_id", pid);
+      if (act) params.set("action", act);
+      if (min) params.set("min_score", min);
+      if (q) params.set("q", q);
+      const data = await api(`/api/matches?${params}`);
+      document.getElementById("matches-count").textContent = `${data.total} total matches`;
+      document.getElementById("matches-list").innerHTML = data.items.map((m) => {
+        const pct = m.match_score != null ? `${Math.round(m.match_score * 100)}%` : "n/a";
+        const cls = (m.match_score ?? 0) >= 0.7 ? "good" : "mid";
+        return `
+          <div class="card">
+            <div class="row" style="justify-content:space-between;">
+              <div>
+                <a href="${esc(m.application_url)}" target="_blank" rel="noopener"><strong>${esc(m.title)}</strong></a>
+                <span class="muted">at ${esc(m.company_name || "Unknown")}</span>
+              </div>
+              <span class="badge ${cls}">Match ${pct}</span>
+            </div>
+            <div class="muted" style="margin:0.35rem 0;">
+              ${esc(m.location || "Unspecified")}${m.is_remote ? " · Remote" : ""}
+              ${m.salary_low ? ` · $${m.salary_low.toLocaleString()}${m.salary_high ? `-$${m.salary_high.toLocaleString()}` : ""}` : ""}
+            </div>
+            <div class="row">
+              ${["saved", "applied", "dismissed"].map((a) =>
+                `<button class="ghost ${m.user_action === a ? "active" : ""}" onclick="setAction(${m.id}, '${m.user_action === a ? "" : a}')">${a}</button>`
+              ).join("")}
+            </div>
+          </div>
+        `;
+      }).join("") || `<div class="card muted">No matches found.</div>`;
+    }
+
+    async function setAction(id, action) {
+      await api(`/api/matches/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ user_action: action || null }),
+      });
+      await loadMatches();
+    }
+
+    async function loadBoards() {
+      const boards = await api("/api/boards");
+      document.getElementById("boards-body").innerHTML = boards.map((b) => `
+        <tr>
+          <td>${esc(b.company_name || b.board_token)}</td>
+          <td>${esc(b.provider)}</td>
+          <td><code>${esc(b.board_token)}</code></td>
+          <td>${b.open_postings ?? 0}</td>
+          <td class="muted">${b.last_polled_at ? new Date(b.last_polled_at).toLocaleString() : "Never"}</td>
+        </tr>
+      `).join("") || `<tr><td colspan="5" class="muted">No ATS boards tracked yet.</td></tr>`;
+    }
+
+    document.getElementById("btn-filter").addEventListener("click", loadMatches);
+
+    document.getElementById("profile-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      await api("/api/profiles", {
+        method: "POST",
+        body: JSON.stringify({
+          name: fd.get("name"),
+          job_title: fd.get("job_title"),
+          exclude: fd.get("exclude") || "",
+          remote_ok: fd.get("remote_ok") === "true",
+          resume_text: fd.get("resume_text") || null,
+        }),
+      });
+      e.target.reset();
+      await Promise.all([loadStats(), loadProfiles()]);
+    });
+
+    document.getElementById("board-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      await api("/api/boards", {
+        method: "POST",
+        body: JSON.stringify({
+          url: fd.get("url"),
+          company_name: fd.get("company_name") || null,
+        }),
+      });
+      e.target.reset();
+      await Promise.all([loadStats(), loadBoards()]);
+    });
+
+    Promise.all([loadStats(), loadProfiles(), loadMatches(), loadBoards()]);
+  </script>
+</body>
+</html>
