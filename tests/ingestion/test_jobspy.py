@@ -1,12 +1,15 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
 
 from earlybird_scout.ingestion.jobspy import (
+    JobSpyTarget,
     compute_since_hours,
     generate_job_postings,
     record_jobspy_companies,
+    run_jobspy_targets,
     structured_usd_salary,
 )
 
@@ -75,3 +78,76 @@ def test_generate_job_postings_and_record_companies():
     refs = up.call_args.args[1]
     assert len(refs) == 1
     assert (refs[0].provider, refs[0].board_token) == ("greenhouse", "acme")
+
+
+def test_run_jobspy_targets_uses_callbacks_and_resolves_short_urls():
+    df = pd.DataFrame(
+        [
+            {
+                "title": "Data Engineer",
+                "company": "Acme",
+                "company_industry": "Tech",
+                "location": "Remote, US",
+                "is_remote": True,
+                "date_posted": datetime(2026, 12, 1),
+                "job_level": "mid",
+                "min_amount": -1,
+                "max_amount": -1,
+                "currency": None,
+                "interval": None,
+                "emails": "",
+                "job_url": "https://indeed.com/viewjob?jk=9",
+                "job_url_direct": "https://grnh.se/abc123",
+                "site": "indeed",
+                "description": "Salary: $150,000 - $180,000 per year",
+            }
+        ]
+    )
+    created = []
+    upserted = []
+    done = []
+
+    def factory(fields, search_title):
+        obj = SimpleNamespace(**fields, search_title=search_title)
+        created.append(obj)
+        return obj
+
+    def upsert_fn(_session, postings, source):
+        upserted.append((source, len(postings)))
+        return len(postings)
+
+    def done_fn(_session, target):
+        done.append(target.title)
+
+    session = mock.MagicMock()
+    with (
+        mock.patch("earlybird_scout.ingestion.jobspy.scrape_jobs", return_value=df),
+        mock.patch(
+            "earlybird_scout.ingestion.jobspy.resolve_url",
+            return_value="https://boards.greenhouse.io/acme/jobs/777",
+        ),
+        mock.patch(
+            "earlybird_scout.ingestion.jobspy.upsert_ats_companies",
+            return_value=1,
+        ) as upsert_boards,
+    ):
+        summary = run_jobspy_targets(
+            session,
+            [JobSpyTarget(title="Data Engineer", id=5)],
+            upsert_postings_fn=upsert_fn,
+            on_target_done=done_fn,
+            posting_factory=factory,
+        )
+
+    assert summary == {
+        "targets": 1,
+        "raw": 1,
+        "valid": 1,
+        "inserted": 1,
+        "boards_discovered": 1,
+    }
+    assert created[0].application_url == "https://boards.greenhouse.io/acme/jobs/777"
+    assert created[0].search_title == "Data Engineer"
+    assert upserted == [("jobspy", 1)]
+    assert done == ["Data Engineer"]
+    upsert_boards.assert_called_once()

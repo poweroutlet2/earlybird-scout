@@ -1,15 +1,14 @@
-from threading import RLock, local
-
+from contextlib import nullcontext
+from html import unescape
 import hashlib
 import json
 import logging
 import math
 import os
-import re
 from random import uniform
+import re
+from threading import RLock, local
 from time import monotonic, sleep
-from html import unescape
-from contextlib import nullcontext
 
 import numpy as np
 import requests
@@ -22,6 +21,7 @@ from earlybird_scout.matcher.v2_prompts import PAIR_QUESTIONS, ROLE_QUESTION
 log = logging.getLogger(__name__)
 
 ROLE_QUESTION_VERSION = "role-v1"
+BUDGET_LOCK_ID = 7241815
 
 
 def digest(value):
@@ -77,43 +77,38 @@ def log_usage(
     conn=None,
 ):
     if engine is None:
-        return
+        return None
+    from earlybird_scout.matcher import helpers
+
     try:
-        with nullcontext(conn) if conn is not None else engine.begin() as conn:
-            metadata_json = json.dumps(
-                dict(
-                    {
-                        k: v
-                        for k, v in (context or {}).items()
-                        if k in ("count", "backfill")
-                    },
-                    **(
-                        {"estimated": True, "failed_call": failed_call}
-                        if estimate is not None
-                        else {}
-                    ),
-                )
-            )
-            meta_expr = ":metadata" if is_sqlite(conn) else "CAST(:metadata AS jsonb)"
-            result = conn.execute(
-                text(
-                    f"""INSERT INTO ai_usage(service,purpose,provider,model,input_tokens,output_tokens,cost_usd,search_profile_id,metadata)
-                VALUES ('matcher',:purpose,:provider,:model,:i,:o,:cost,:sid,{meta_expr}) RETURNING id"""
-                ),
-                dict(
-                    purpose=purpose,
-                    provider=provider,
-                    model=model,
-                    i=usage.get("input_tokens", usage.get("prompt_tokens")),
-                    o=usage.get("completion_tokens"),
-                    cost=estimate
+        metadata_json = json.dumps(
+            dict(
+                {
+                    k: v
+                    for k, v in (context or {}).items()
+                    if k in ("count", "backfill")
+                },
+                **(
+                    {"estimated": True, "failed_call": failed_call}
                     if estimate is not None
-                    else cost(provider, usage, model),
-                    sid=(context or {}).get("id"),
-                    metadata=metadata_json,
+                    else {}
                 ),
             )
-            return result.scalar()
+        )
+        with nullcontext(conn) if conn is not None else engine.begin() as active_conn:
+            return helpers.get_adapter().log_ai_usage(
+                active_conn,
+                purpose=purpose,
+                provider=provider,
+                model=model,
+                input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
+                output_tokens=usage.get("completion_tokens"),
+                cost_usd=estimate
+                if estimate is not None
+                else cost(provider, usage, model),
+                context=context,
+                metadata_json=metadata_json,
+            )
     except Exception:
         log.warning("Could not record AI usage", exc_info=True)
         return None
@@ -129,6 +124,19 @@ class BudgetBusy(RuntimeError):
 
 class UserBudgetExhausted(RuntimeError):
     pass
+
+
+def _owner_id(context):
+    if not context:
+        return None
+    from earlybird_scout.matcher import helpers
+
+    owner_key = helpers.get_adapter().owner_key
+    for key in (owner_key, "user_id", "owner_id"):
+        value = context.get(key)
+        if value is not None:
+            return value
+    return None
 
 
 class Clients:
@@ -161,9 +169,14 @@ class Clients:
             deadline = monotonic() + 2.0
             while True:
                 with self.engine.begin() as conn:
-                    acquired = conn.execute(
-                        text("SELECT pg_try_advisory_xact_lock(7241815)")
-                    ).scalar()
+                    acquired = (
+                        True
+                        if is_sqlite(conn)
+                        else conn.execute(
+                            text("SELECT pg_try_advisory_xact_lock(:id)"),
+                            {"id": BUDGET_LOCK_ID},
+                        ).scalar()
+                    )
                     if acquired:
                         fresh = budgeted_client(self.engine, self.search_count)
                         self.budget = min(self.budget, self.spent + fresh.budget)
@@ -171,15 +184,16 @@ class Clients:
                             self.user_spent[uid] = max(
                                 self.user_spent.get(uid, 0), spent
                             )
-                        uid = (context or {}).get("user_id")
+                        uid = _owner_id(context)
                         if self.spent + reserve > self.budget:
                             raise BudgetExhausted("AI budget exhausted")
                         if (
                             uid is not None
+                            and self.user_budget is not None
                             and self.user_spent.get(uid, 0) + reserve > self.user_budget
                         ):
                             raise UserBudgetExhausted(
-                                f"AI budget exhausted for user {uid}"
+                                f"AI budget exhausted for owner {uid}"
                             )
                         reservation = log_usage(
                             self.engine,
@@ -237,28 +251,29 @@ class Clients:
 
     def _call(self, provider, payload, purpose, context=None, reserved=False):
         if provider == "openrouter":
-            payload = {**payload, "provider": {**payload.get("provider", {}), "data_collection": "deny"}}
+            payload = {
+                **payload,
+                "provider": {**payload.get("provider", {}), "data_collection": "deny"},
+            }
         model = payload["model"]
         reserve = self.reserve(provider, payload, purpose)
         with self._budget_lock:
-            user_id = (context or {}).get("user_id")
+            uid = _owner_id(context)
             if not reserved:
                 if self.budget is not None and self.spent + reserve > self.budget:
                     raise BudgetExhausted("AI budget exhausted")
                 if (
                     self.user_budget is not None
-                    and user_id is not None
-                    and self.user_spent.get(user_id, 0.0) + reserve > self.user_budget
+                    and uid is not None
+                    and self.user_spent.get(uid, 0.0) + reserve > self.user_budget
                 ):
-                    raise UserBudgetExhausted(f"AI budget exhausted for user {user_id}")
+                    raise UserBudgetExhausted(f"AI budget exhausted for owner {uid}")
                 key = os.environ[
                     "JEV_API_KEY" if provider == "jev" else "OPENROUTER_API_KEY"
                 ]
                 self.spent += reserve
-                if user_id is not None:
-                    self.user_spent[user_id] = (
-                        self.user_spent.get(user_id, 0.0) + reserve
-                    )
+                if uid is not None:
+                    self.user_spent[uid] = self.user_spent.get(uid, 0.0) + reserve
         if reserved:
             key = os.environ[
                 "JEV_API_KEY" if provider == "jev" else "OPENROUTER_API_KEY"
@@ -303,8 +318,8 @@ class Clients:
             raise
         with self._budget_lock:
             self.spent += actual - reserve
-            if user_id is not None:
-                self.user_spent[user_id] += actual - reserve
+            if uid is not None:
+                self.user_spent[uid] += actual - reserve
         self.last_usage_id = log_usage(
             self.engine, purpose, provider, model, usage, context
         )
@@ -437,18 +452,25 @@ def role_state(candidate, job):
 
 
 _default_clients: Clients | None = None
+_default_clients_lock = RLock()
 
 
 def _get_clients() -> Clients:
     global _default_clients
-    if _default_clients is None:
-        _default_clients = Clients()
-    return _default_clients
+    with _default_clients_lock:
+        if _default_clients is None:
+            _default_clients = Clients()
+        return _default_clients
 
 
 def embed_texts(texts: list[str], purpose: str = "embed"):
     return _get_clients().embed(texts, purpose=purpose)
 
 
-def score_pair(resume_text: str, job: dict):
-    return _get_clients().score({"resume_text": resume_text}, job)
+def score_pair(candidate_or_resume, job: dict):
+    candidate = (
+        candidate_or_resume
+        if isinstance(candidate_or_resume, dict)
+        else {"resume_text": candidate_or_resume}
+    )
+    return _get_clients().score(candidate, job)

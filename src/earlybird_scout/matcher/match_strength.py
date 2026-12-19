@@ -37,3 +37,23 @@ def match_tier(probabilities, score, title=None, levels=None, search_title=None)
     requirements = probabilities.get("requirements")
     requirements = score if requirements is None else float(requirements)
     return 1 if requirements is not None and requirements >= REQUIREMENTS_CUTOFF else 2
+
+
+def match_tier_sql(match, posting, search):
+    def probability(name):
+        return f"({match}.match_detail->'probabilities'->>'{name}')::float"
+
+    role = probability("role")
+    field = f"COALESCE({probability('field')}, {match}.match_score)"
+    requirements = f"COALESCE({probability('requirements')}, {match}.match_score)"
+    has_levels = f"{search}.level ~ '{_LEVEL_SET}'"
+    excluded = f"'(?<![[:alnum:]])({_EXCLUDED_TITLES})(?![[:alnum:]])'"
+    staff = f"'(?<![[:alnum:]]){_STAFF_TITLE}(?![[:alnum:]])'"
+    return f"""CASE
+        WHEN {role} IS NOT NULL AND ({role} < {ROLE_CUTOFF} OR {role} = 'NaN'::float) THEN 3
+        WHEN {role} IS NULL AND ({field} IS NULL OR {field} < {FIELD_CUTOFF} OR {field} = 'NaN'::float) THEN 3
+        WHEN {has_levels} AND {posting}.title ~* {excluded} AND NOT coalesce({search}.job_title ~* {excluded}, false) THEN 3
+        WHEN {has_levels} AND {posting}.title ~* {staff} AND NOT coalesce({search}.job_title ~* {staff}, false) THEN 2
+        WHEN {role} IS NOT NULL THEN CASE WHEN {field} >= {FIELD_CUTOFF} AND {field} <> 'NaN'::float THEN 1 ELSE 2 END
+        WHEN {requirements} >= {REQUIREMENTS_CUTOFF} AND {requirements} <> 'NaN'::float THEN 1
+        ELSE 2 END"""

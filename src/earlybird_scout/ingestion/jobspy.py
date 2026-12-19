@@ -1,13 +1,14 @@
-"""Scrape job postings via python-jobspy for active search profiles."""
+"""Scrape job postings via python-jobspy for active search profiles or custom targets."""
 
 import argparse
-import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional
+import math
+from typing import Any, Callable, List, Optional, Sequence
 
-import requests
 from jobspy import scrape_jobs
+import requests
 from sqlalchemy import text
 
 from earlybird_scout.common.config import get_session
@@ -31,6 +32,13 @@ HOURS_OLD_CAP = 504
 RESULTS_PER_DAY = 60
 RESULTS_WANTED_FLOOR = 75
 RESULTS_WANTED_CAP = 300
+
+
+@dataclass(frozen=True)
+class JobSpyTarget:
+    title: str
+    last_search_timestamp: Optional[datetime] = None
+    id: Optional[int] = None
 
 
 def compute_since_hours(
@@ -83,8 +91,20 @@ def structured_usd_salary(low, high, currency, interval):
         return None, None
 
 
-def generate_job_postings(job_postings_df) -> List[JobPosting]:
+def _default_posting_factory(fields: dict[str, Any], _search_title: Optional[str]) -> JobPosting:
+    return JobPosting(**fields)
+
+
+def generate_job_postings(
+    job_postings_df,
+    search_title: Optional[str] = None,
+    posting_factory: Optional[Callable[[dict[str, Any], Optional[str]], Any]] = None,
+) -> List[Any]:
     if "job_url_direct" not in job_postings_df.columns:
+        logger.warning(
+            "No job_url_direct column found in job postings dataframe for %s",
+            search_title,
+        )
         return []
 
     df = job_postings_df.dropna(subset=["job_url_direct"]).copy()
@@ -100,6 +120,7 @@ def generate_job_postings(job_postings_df) -> List[JobPosting]:
     grnh_mask = df["job_url_direct"].str.contains("grnh.se", case=False, na=False)
     if grnh_mask.any():
         indices = df[grnh_mask].index.tolist()
+        logger.info("Resolving %s grnh.se short URLs", len(indices))
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = {
                 executor.submit(resolve_url, df.at[idx, "job_url_direct"]): idx
@@ -107,14 +128,17 @@ def generate_job_postings(job_postings_df) -> List[JobPosting]:
             }
             for future in as_completed(futures):
                 idx = futures[future]
+                short_url = df.at[idx, "job_url_direct"]
                 resolved = future.result()
-                if resolved:
+                if resolved and resolved != short_url:
+                    logger.info("Resolved %s -> %s", short_url, resolved)
                     df.at[idx, "job_url_direct"] = resolved
 
     df["application_provider"] = df["job_url_direct"].apply(set_application_provider)
     df = df[~df["company"].apply(is_blacklisted_company)]
 
-    values: List[JobPosting] = []
+    factory = posting_factory or _default_posting_factory
+    values: List[Any] = []
     for posting in df.itertuples():
         application_url: str = posting.job_url_direct
         if not application_url:
@@ -142,31 +166,34 @@ def generate_job_postings(job_postings_df) -> List[JobPosting]:
         if salary_low is None and salary_high is None:
             salary_low, salary_high = extract_annualized_usd(posting.description)
 
-        values.append(
-            JobPosting(
-                title=posting.title,
-                normalized_title=normalize_title(posting.title),
-                location=posting.location,
-                is_remote=is_remote,
-                date_posted=posting.date_posted,
-                job_level=getattr(posting, "job_level", None),
-                salary_low=salary_low,
-                salary_high=salary_high,
-                emails=posting.emails,
-                application_provider=posting.application_provider,
-                application_url=application_url,
-                source=getattr(posting, "site", "jobspy"),
-                source_url=getattr(posting, "job_url", None),
-                company_name=posting.company,
-                company_industry=getattr(posting, "company_industry", None),
-                description=posting.description,
-            )
+        fields = dict(
+            title=posting.title,
+            normalized_title=normalize_title(posting.title),
+            location=posting.location,
+            is_remote=is_remote,
+            date_posted=posting.date_posted,
+            job_level=getattr(posting, "job_level", None),
+            salary_low=salary_low,
+            salary_high=salary_high,
+            emails=posting.emails,
+            application_provider=posting.application_provider,
+            application_url=application_url,
+            source=getattr(posting, "site", "jobspy"),
+            source_url=getattr(posting, "job_url", None),
+            company_name=posting.company,
+            company_industry=getattr(posting, "company_industry", None),
+            description=posting.description,
         )
+        values.append(factory(fields, search_title))
 
     return values
 
 
-def record_jobspy_companies(session, job_postings: List[JobPosting]) -> int:
+def record_jobspy_companies(
+    session,
+    job_postings: Sequence[Any],
+    upsert_companies_fn: Optional[Callable[..., int]] = None,
+) -> int:
     """Discover ATS boards seen in scraped postings into ats_company."""
     refs = []
     company_names = {}
@@ -180,17 +207,22 @@ def record_jobspy_companies(session, job_postings: List[JobPosting]) -> int:
                 )
     if not refs:
         return 0
+    if upsert_companies_fn is not None:
+        return upsert_companies_fn(
+            session, refs, discovered_via="jobspy", company_names=company_names
+        )
     return upsert_ats_companies(
         session, refs, discovered_via="jobspy", company_names=company_names
     )
 
 
-def get_active_profile_titles(session) -> List[dict]:
+def get_active_profile_titles(session) -> List[JobSpyTarget]:
     rows = session.execute(
         text(
             """
             WITH ranked AS (
-                SELECT job_title,
+                SELECT id,
+                       job_title,
                        last_search_timestamp,
                        ROW_NUMBER() OVER (
                            PARTITION BY lower(trim(job_title))
@@ -199,13 +231,156 @@ def get_active_profile_titles(session) -> List[dict]:
                 FROM search_profile
                 WHERE active = true
             )
-            SELECT job_title, last_search_timestamp
+            SELECT id, job_title, last_search_timestamp
             FROM ranked
             WHERE rn = 1
             """
         )
     ).mappings()
-    return [dict(r) for r in rows]
+    return [
+        JobSpyTarget(
+            id=r["id"],
+            title=r["job_title"],
+            last_search_timestamp=r["last_search_timestamp"],
+        )
+        for r in rows
+    ]
+
+
+def run_jobspy_targets(
+    session: Any,
+    targets: Sequence[JobSpyTarget],
+    *,
+    upsert_postings_fn: Optional[Callable[[Any, List[Any], str], int]] = None,
+    upsert_companies_fn: Optional[Callable[..., int]] = None,
+    on_target_done: Optional[Callable[[Any, JobSpyTarget], None]] = None,
+    posting_factory: Optional[Callable[[dict[str, Any], Optional[str]], Any]] = None,
+    site_name: Optional[List[str]] = None,
+    location: str = "United States",
+    country_indeed: str = "USA",
+    hours_old_override: Optional[int] = None,
+    results_wanted_override: Optional[int] = None,
+    is_remote: bool = True,
+    proxies: Optional[List[str]] = None,
+) -> dict[str, int]:
+    total_raw = 0
+    total_valid = 0
+    total_inserted = 0
+    total_boards = 0
+
+    upsert_postings = upsert_postings_fn or upsert_job_postings
+    sites = site_name or ["indeed"]
+
+    for index, target in enumerate(targets):
+        try:
+            hours_old = (
+                hours_old_override
+                if hours_old_override is not None
+                else compute_since_hours(target.last_search_timestamp)
+            )
+            results_wanted = (
+                results_wanted_override
+                if results_wanted_override is not None
+                else min(
+                    RESULTS_WANTED_CAP,
+                    max(
+                        RESULTS_WANTED_FLOOR,
+                        math.ceil(hours_old / 24) * RESULTS_PER_DAY,
+                    ),
+                )
+            )
+            logger.info(
+                "Search window for %s: %sh, %s results",
+                target.title,
+                hours_old,
+                results_wanted,
+            )
+            search_term = f"{target.title} NOT ({', '.join(COMPANY_BLACKLIST)})"
+            logger.info(
+                "Scraping job postings (%s/%s) for %s",
+                index + 1,
+                len(targets),
+                target.title,
+            )
+            df = scrape_jobs(
+                site_name=sites,
+                search_term=search_term,
+                location=location,
+                results_wanted=results_wanted,
+                hours_old=hours_old,
+                country_indeed=country_indeed,
+                enforce_annual_salary=True,
+                is_remote=is_remote,
+                proxies=proxies if proxies is not None else [],
+            )
+            total_raw += len(df)
+            postings = generate_job_postings(
+                df, search_title=target.title, posting_factory=posting_factory
+            )
+            total_valid += len(postings)
+            logger.info(
+                "Found %s valid postings (of %s raw) for %s",
+                len(postings),
+                len(df),
+                target.title,
+            )
+            if postings:
+                total_inserted += upsert_postings(session, postings, "jobspy")
+                total_boards += record_jobspy_companies(
+                    session, postings, upsert_companies_fn=upsert_companies_fn
+                )
+            if on_target_done is not None:
+                on_target_done(session, target)
+        except Exception as exc:
+            session.rollback()
+            logger.error("Error processing target %s: %s", target.title, exc, exc_info=True)
+            continue
+
+    return {
+        "targets": len(targets),
+        "raw": total_raw,
+        "valid": total_valid,
+        "inserted": total_inserted,
+        "boards_discovered": total_boards,
+    }
+
+
+def _update_profile_timestamp(session: Any, target: JobSpyTarget) -> None:
+    session.execute(
+        text(
+            "UPDATE search_profile SET last_search_timestamp = CURRENT_TIMESTAMP "
+            "WHERE lower(trim(job_title)) = lower(trim(:title))"
+        ),
+        {"title": target.title},
+    )
+    session.commit()
+
+
+def scrape_and_ingest(
+    titles: Optional[List[str]] = None,
+    location: str = "United States",
+    hours_old: Optional[int] = None,
+    results_wanted: Optional[int] = None,
+    db_url: Optional[str] = None,
+) -> dict[str, int]:
+    logger.info("Starting JobSpy scraper")
+    with get_session(db_url) as session:
+        if titles:
+            targets = [JobSpyTarget(title=t) for t in titles]
+            on_done = None
+        else:
+            targets = get_active_profile_titles(session)
+            on_done = _update_profile_timestamp
+        summary = run_jobspy_targets(
+            session,
+            targets,
+            on_target_done=on_done,
+            location=location,
+            hours_old_override=hours_old,
+            results_wanted_override=results_wanted,
+        )
+    logger.info("JobSpy scraper finished: %s", summary)
+    return summary
 
 
 def run_scraper(
@@ -214,60 +389,13 @@ def run_scraper(
     hours_old_override: Optional[int] = None,
     db_url: Optional[str] = None,
 ) -> int:
-    logger.info("Starting JobSpy scraper")
-    total_inserted = 0
-
-    with get_session(db_url) as session:
-        if titles:
-            targets = [{"job_title": t, "last_search_timestamp": None} for t in titles]
-        else:
-            targets = get_active_profile_titles(session)
-
-        logger.info("Scraping %s search title(s)", len(targets))
-        for target in targets:
-            title = target["job_title"]
-            try:
-                hours_old = hours_old_override or compute_since_hours(
-                    target["last_search_timestamp"]
-                )
-                results_wanted = min(
-                    RESULTS_WANTED_CAP,
-                    max(
-                        RESULTS_WANTED_FLOOR,
-                        math.ceil(hours_old / 24) * RESULTS_PER_DAY,
-                    ),
-                )
-                search_term = f"{title} NOT ({', '.join(COMPANY_BLACKLIST)})"
-                df = scrape_jobs(
-                    site_name=["indeed"],
-                    search_term=search_term,
-                    location=location,
-                    results_wanted=results_wanted,
-                    hours_old=hours_old,
-                    country_indeed="USA",
-                    enforce_annual_salary=True,
-                    is_remote=True,
-                    proxies=[],
-                )
-                postings = generate_job_postings(df)
-                if postings:
-                    total_inserted += upsert_job_postings(session, postings, "jobspy")
-                    record_jobspy_companies(session, postings)
-                if not titles:
-                    session.execute(
-                        text(
-                            "UPDATE search_profile SET last_search_timestamp = CURRENT_TIMESTAMP "
-                            "WHERE lower(trim(job_title)) = lower(trim(:title))"
-                        ),
-                        {"title": title},
-                    )
-                    session.commit()
-            except Exception as exc:
-                session.rollback()
-                logger.error("Error scraping %s: %s", title, exc, exc_info=True)
-
-    logger.info("JobSpy scraper finished (inserted=%s)", total_inserted)
-    return total_inserted
+    summary = scrape_and_ingest(
+        titles=titles,
+        location=location,
+        hours_old=hours_old_override,
+        db_url=db_url,
+    )
+    return summary["inserted"]
 
 
 def main() -> None:

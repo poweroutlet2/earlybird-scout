@@ -3,8 +3,9 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
-if os.getenv("PYTHON_DOTENV_DISABLED") != "1":
-    load_dotenv()
+if os.getenv("REALISTIC_MODE") != "1":
+    if os.getenv("PYTHON_DOTENV_DISABLED") != "1":
+        load_dotenv()
 
 
 @dataclass(frozen=True)
@@ -24,11 +25,20 @@ class Config:
     daily_budget_per_search: float = float(
         os.getenv("MATCH_DAILY_BUDGET_PER_SEARCH_USD", "0.10")
     )
-    owner_daily_budget: float = float(os.getenv("MATCH_OWNER_DAILY_BUDGET_USD", "2"))
+    owner_daily_budget: float = float(
+        os.getenv(
+            "MATCH_OWNER_DAILY_BUDGET_USD",
+            os.getenv("MATCH_USER_DAILY_BUDGET_USD", "2"),
+        )
+    )
     jev_concurrency: int = max(1, min(16, int(os.getenv("MATCH_JEV_CONCURRENCY", "4"))))
     fast_slice_seconds: float = float(os.getenv("MATCH_FAST_SLICE_SECONDS", "20"))
     jev_model: str = "jev-1.14.0"
     question_version: str = "noul-v1"
+
+    @property
+    def user_daily_budget(self) -> float:
+        return self.owner_daily_budget
 
 
 CONFIG = Config()

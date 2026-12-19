@@ -732,7 +732,7 @@ def _prepare_search(search: SearchMatchData | dict[str, Any]) -> _PreparedSearch
     # Unknown names (e.g. "any") would otherwise reject every posting.
     levels = [level for level in levels or [] if level in _LEVELS]
     return _PreparedSearch(
-        owner_id=search["owner_id"],
+        owner_id=search.get("owner_id", search.get("user_id", 0)),
         remote_ok=search.get("remote_ok", True),
         # NULL metros means "on-site anywhere in the US".
         metros=frozenset(search["metros"]) if search.get("metros") is not None else None,
@@ -741,6 +741,9 @@ def _prepare_search(search: SearchMatchData | dict[str, Any]) -> _PreparedSearch
         exclude=_clean_keywords(search.get("exclude")),
         levels=tuple(levels),
     )
+
+
+_prepare_subscription = _prepare_search
 
 
 def _location_matches(job: _PreparedJob, sub: _PreparedSearch) -> bool:
