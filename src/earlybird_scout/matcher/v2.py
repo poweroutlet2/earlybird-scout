@@ -1205,6 +1205,7 @@ def run_once(
     flag_changed_inputs(active_engine, searches)
     client = budgeted_client(active_engine, searches)
     counts: Dict[int, int] = {}
+    last_error: Optional[Exception] = None
     for search in searches:
         try:
             backfill = bool(search.get("needs_backfill"))
@@ -1235,13 +1236,24 @@ def run_once(
                         conn, search["id"], search.get("search_revision", 0)
                     )
             counts[search["id"]] = written
-        except Exception:
+        except (BudgetExhausted, BudgetBusy):
+            raise
+        except Exception as exc:
+            last_error = exc
             log.exception("run_once failed for search %s", search["id"])
-    active_adapter.on_matches_written(search_id=search_id)
+            try:
+                record_failure(active_engine, search, exc)
+            except Exception:
+                log.exception("Could not record failure for search %s", search["id"])
+    if counts:
+        active_adapter.on_matches_written(search_id=search_id)
+    if last_error is not None and (search_id is not None or not counts):
+        raise last_error
     return counts
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description="Run semantic matching")
     parser.add_argument("--profile-id", type=int, default=None)
     args = parser.parse_args()

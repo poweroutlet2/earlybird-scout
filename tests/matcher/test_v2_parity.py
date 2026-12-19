@@ -350,3 +350,40 @@ def test_write_matches_rescore_respects_user_action_and_dedup(tmp_path):
             {"id": j1},
         ).scalar_one()
         assert score_after == pytest.approx(0.95)
+
+
+def test_run_once_error_and_budget_propagation(tmp_path, monkeypatch):
+    from earlybird_scout.matcher.v2_clients import BudgetExhausted
+
+    engine = get_engine(db_url=f"sqlite:///{tmp_path / 'run_once_err.db'}")
+    pid, _, _ = _seed_sqlite_profile_and_postings(engine)
+    adapter = EarlybirdScoutAdapter()
+    monkeypatch.setattr(helpers, "engine", engine)
+    monkeypatch.setattr(helpers, "_engine_provider", None)
+    monkeypatch.setattr(helpers, "_adapter", adapter)
+    monkeypatch.setattr(v2, "flag_changed_inputs", lambda eng, searches: None)
+    monkeypatch.setattr(v2, "budgeted_client", lambda eng, searches: _FakeClient(dims=4))
+    monkeypatch.setattr(
+        v2,
+        "retrieve",
+        lambda eng, client, searches, backfill=False, index=None: (
+            {},
+            [],
+            {pid: RuntimeError("retrieve failed")},
+        ),
+    )
+    with pytest.raises(RuntimeError, match="retrieve failed"):
+        v2.run_once(engine, search_id=pid, adapter=adapter)
+    with engine.connect() as conn:
+        err = conn.execute(text("SELECT error FROM match_run ORDER BY id DESC LIMIT 1")).scalar_one()
+    assert "retrieve failed" in err
+
+    monkeypatch.setattr(
+        v2,
+        "retrieve",
+        lambda eng, client, searches, backfill=False, index=None: (_ for _ in ()).throw(
+            BudgetExhausted("out of budget")
+        ),
+    )
+    with pytest.raises(BudgetExhausted):
+        v2.run_once(engine, adapter=adapter)
