@@ -73,13 +73,13 @@ def test_match_tier_thresholds():
 
 
 @pytest.mark.skipif(not TEST_DB_URL, reason="TEST_DATABASE_URL not set")
-def test_earlybird_scout_adapter_write_dedup_and_match_one():
+def test_earlybird_scout_adapter_write_dedup_and_run_once():
     engine = create_engine(TEST_DB_URL)
     with engine.begin() as conn:
         conn.execute(
             text(
                 "TRUNCATE job_match, match_run, search_embedding, job_posting_embedding, "
-                "search_profile, job_posting, ats_company RESTART IDENTITY CASCADE"
+                "search_profile, job_posting, ats_company, jev_pair_score, ai_usage RESTART IDENTITY CASCADE"
             )
         )
         profile_id = conn.execute(
@@ -113,23 +113,33 @@ def test_earlybird_scout_adapter_write_dedup_and_match_one():
     adapter = EarlybirdScoutAdapter()
     vec = np.ones(4, dtype=np.float32)
     vec /= np.linalg.norm(vec)
+    vec_f16 = vec.astype("<f2")
+
+    class _FakeClient:
+        spent = 0.0
+
+        def embed(self, texts, purpose, context=None):
+            return np.tile(vec_f16, (len(texts), 1))
+
+        def score(self, candidate, job):
+            return 0.88, {"probabilities": {"field": 0.92, "requirements": 0.96}}
+
+        def score_role(self, candidate, job):
+            return 0.95, {"probabilities": {"role": 0.95}}
+
+    from dataclasses import replace
+    from earlybird_scout.matcher import helpers
+    from earlybird_scout.matcher.v2_config import CONFIG
 
     with (
-        mock.patch.object(v2.v2_clients, "embed_texts", return_value=[vec]),
-        mock.patch.object(
-            v2.v2_clients,
-            "score_pair",
-            return_value=(0.88, {"probabilities": {"yes": 0.88}}),
-        ),
+        mock.patch.object(helpers, "engine", engine),
+        mock.patch.object(helpers, "_engine_provider", None),
+        mock.patch.object(helpers, "_adapter", adapter),
+        mock.patch.object(v2, "CONFIG", replace(CONFIG, dims=4, jev_concurrency=1)),
+        mock.patch.object(v2, "budgeted_client", return_value=_FakeClient()),
     ):
-        idx = _StubIndex([posting_id], np.vstack([vec]))
-        with engine.connect() as conn:
-            searches = adapter.load_searches(conn, search_id=profile_id)
-        assert len(searches) == 1
-        written = v2.match_one(
-            engine, searches[0], backfill=True, index=idx, adapter=adapter
-        )
-        assert written == 1
+        counts = v2.run_once(engine, search_id=profile_id, adapter=adapter)
+        assert counts[profile_id] == 1
 
         # Re-inserting same company + title within dedup window is skipped
         dup = MatchResult(
@@ -142,7 +152,7 @@ def test_earlybird_scout_adapter_write_dedup_and_match_one():
             title="Senior Software Engineer",
             match_score=0.85,
             match_source=["semantic"],
-            match_detail={"probabilities": {"yes": 0.85}},
+            match_detail={"probabilities": {"field": 0.9, "requirements": 0.9, "role": 0.9}},
             search_levels="senior level",
             search_title="Software Engineer",
         )
