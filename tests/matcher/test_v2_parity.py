@@ -213,3 +213,140 @@ def test_fast_process_search_triggers_adapter_hook(monkeypatch):
     assert fast.process_search(42) == 0
     match_mock.assert_called_once_with(subscription_id=42)
     written_mock.assert_called_once_with(search_id=42)
+
+
+def test_match_locked_mixed_resume_group_keeps_valid_search(tmp_path, monkeypatch):
+    db_url = f"sqlite:///{tmp_path / 'mixed.db'}"
+    engine = get_engine(db_url=db_url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO search_profile (id, name, job_title, resume_text, active, needs_backfill) "
+                "VALUES (1, 'With Resume', 'Data Engineer', 'Python PySpark', 1, 0), "
+                "(2, 'No Resume', 'Data Engineer', '', 1, 0)"
+            )
+        )
+    with_resume = {
+        "id": 1,
+        "owner_id": 1,
+        "job_title": "Data Engineer",
+        "resume_text": "Python PySpark",
+        "has_resume_upload": True,
+        "needs_backfill": False,
+        "search_revision": 0,
+        "related_titles": [],
+        "remote_ok": True,
+        "metros": None,
+        "exclude": None,
+        "level": None,
+    }
+    without_resume = {
+        **with_resume,
+        "id": 2,
+        "owner_id": 2,
+        "resume_text": "",
+        "has_resume_upload": False,
+    }
+
+    adapter = MagicMock()
+    adapter.search_fk_col = "search_profile_id"
+    adapter.owner_key = "owner_id"
+    adapter.load_searches = lambda conn, search_id=None: [with_resume, without_resume]
+    adapter.snapshot_current = lambda conn, search, query_hash: True
+    adapter.write_matches = lambda conn, matches: 0
+    adapter.reconcile_scores = lambda conn, search, results: None
+    adapter.on_missing_resume = MagicMock()
+
+    monkeypatch.setattr(helpers, "engine", engine)
+    monkeypatch.setattr(helpers, "_engine_provider", None)
+    monkeypatch.setattr(helpers, "_adapter", adapter)
+    monkeypatch.setattr(v2, "flag_changed_inputs", lambda eng, searches: None)
+    monkeypatch.setattr(v2, "budgeted_client", lambda eng, searches: _FakeClient(dims=4))
+    retrieved_ids = []
+
+    def fake_retrieve(eng, client, searches, backfill=False, index=None):
+        retrieved_ids.extend(s["id"] for s in searches)
+        return ({s["id"]: {} for s in searches}, [], {})
+
+    monkeypatch.setattr(v2, "retrieve", fake_retrieve)
+    monkeypatch.setattr(v2, "score_search", lambda *a, **k: [])
+
+    v2._match_locked([1, 2], fast=False)
+    assert retrieved_ids == [1]
+    adapter.on_missing_resume.assert_called_once()
+    assert adapter.on_missing_resume.call_args.args[1]["id"] == 2
+
+
+def test_write_matches_rescore_respects_user_action_and_dedup(tmp_path):
+    from earlybird_scout.matcher.types import MatchResult
+
+    engine = get_engine(db_url=f"sqlite:///{tmp_path / 'rescore.db'}")
+    pid, j1, j2 = _seed_sqlite_profile_and_postings(engine)
+    adapter = EarlybirdScoutAdapter()
+
+    base = dict(
+        owner_id=pid,
+        search_id=pid,
+        application_provider="greenhouse",
+        company_name="Acme",
+        title="Senior Data Engineer",
+        search_levels="senior level",
+        search_title="Data Engineer",
+    )
+    m1 = MatchResult(
+        job_id=j1,
+        application_url="https://boards.greenhouse.io/acme/jobs/1",
+        match_score=0.80,
+        match_source=["title"],
+        match_detail={"probabilities": {"field": 0.9, "requirements": 0.9, "role": 0.9}},
+        **base,
+    )
+    m1_updated = MatchResult(
+        job_id=j1,
+        application_url="https://boards.greenhouse.io/acme/jobs/1",
+        match_score=0.95,
+        match_source=["title", "semantic"],
+        match_detail={"probabilities": {"field": 0.96, "requirements": 0.96, "role": 0.96}},
+        **base,
+    )
+    m1_dup_url = MatchResult(
+        job_id=j2,
+        application_url="https://boards.greenhouse.io/acme/jobs/999",
+        match_score=0.99,
+        match_source=["semantic"],
+        match_detail={"probabilities": {"field": 0.99, "requirements": 0.99, "role": 0.99}},
+        **base,
+    )
+
+    with engine.begin() as conn:
+        assert adapter.write_matches(conn, [m1]) == 1
+        # Different URL with same company+title within dedup window is still skipped.
+        assert adapter.write_matches(conn, [m1_dup_url]) == 0
+        # Same URL updates score and match_source while user_action IS NULL.
+        assert adapter.write_matches(conn, [m1_updated]) == 1
+        row = conn.execute(
+            text("SELECT match_score, match_source FROM job_match WHERE job_posting_id = :id"),
+            {"id": j1},
+        ).one()
+        assert row[0] == pytest.approx(0.95)
+        assert "semantic" in row[1]
+
+        # Once dismissed, re-scoring must not overwrite the row.
+        conn.execute(
+            text("UPDATE job_match SET user_action = 'dismissed' WHERE job_posting_id = :id"),
+            {"id": j1},
+        )
+        m1_after_dismiss = MatchResult(
+            job_id=j1,
+            application_url="https://boards.greenhouse.io/acme/jobs/1",
+            match_score=0.60,
+            match_source=["title"],
+            match_detail={"probabilities": {"field": 0.6, "requirements": 0.6, "role": 0.6}},
+            **base,
+        )
+        assert adapter.write_matches(conn, [m1_after_dismiss]) == 0
+        score_after = conn.execute(
+            text("SELECT match_score FROM job_match WHERE job_posting_id = :id"),
+            {"id": j1},
+        ).scalar_one()
+        assert score_after == pytest.approx(0.95)

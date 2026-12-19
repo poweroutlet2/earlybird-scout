@@ -452,13 +452,15 @@ def role_state(candidate, job):
 
 
 _default_clients: Clients | None = None
+_default_clients_lock = RLock()
 
 
 def _get_clients() -> Clients:
     global _default_clients
-    if _default_clients is None:
-        _default_clients = Clients()
-    return _default_clients
+    with _default_clients_lock:
+        if _default_clients is None:
+            _default_clients = Clients()
+        return _default_clients
 
 
 def embed_texts(texts: list[str], purpose: str = "embed"):

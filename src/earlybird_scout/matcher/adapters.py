@@ -258,6 +258,7 @@ class EarlybirdScoutAdapter:
             written = 0
             for m in unique:
                 pid = m.search_id or m.owner_id
+                u_hash = url_hash(m.application_url)
                 existing_rows = conn.execute(
                     text(
                         """
@@ -266,10 +267,11 @@ class EarlybirdScoutAdapter:
                         FROM job_match jm
                         JOIN job_posting jp ON jp.id = jm.job_posting_id
                         WHERE jm.search_profile_id = :pid
+                          AND jm.application_url_hash != :new_hash
                           AND jm.created_at >= :cutoff
                         """
                     ),
-                    {"pid": pid, "cutoff": cutoff},
+                    {"pid": pid, "new_hash": u_hash, "cutoff": cutoff},
                 ).mappings()
                 new_ck = company_key(
                     m.company_name,
@@ -310,13 +312,14 @@ class EarlybirdScoutAdapter:
                             match_source = EXCLUDED.match_source,
                             match_detail = EXCLUDED.match_detail,
                             updated_at = CURRENT_TIMESTAMP
+                        WHERE job_match.user_action IS NULL
                         """
                     ),
                     {
                         "job_posting_id": m.job_id,
                         "search_profile_id": pid,
                         "application_url": m.application_url,
-                        "application_url_hash": url_hash(m.application_url),
+                        "application_url_hash": u_hash,
                         "application_provider": m.application_provider or "unknown",
                         "match_score": m.match_score,
                         "match_source": json.dumps(m.match_source) if m.match_source is not None else None,
@@ -344,7 +347,7 @@ class EarlybirdScoutAdapter:
             )
             SELECT m.job_posting_id, m.search_profile_id, m.application_url,
                    m.application_provider, v.score,
-                   ARRAY(SELECT jsonb_array_elements_text(v.sources)), v.detail
+                   ARRAY(SELECT jsonb_array_elements_text(coalesce(v.sources, '[]'::jsonb))), v.detail
             FROM unnest(
                 CAST(:job_posting_ids AS int[]),
                 CAST(:profile_ids AS int[]),
@@ -360,6 +363,7 @@ class EarlybirdScoutAdapter:
                 FROM job_match existing
                 JOIN job_posting jp_old ON jp_old.id = existing.job_posting_id
                 WHERE existing.search_profile_id = m.search_profile_id
+                  AND existing.application_url_hash <> digest(m.application_url, 'sha256')
                   AND existing.created_at >= now() - make_interval(days => :dedup_days)
                   AND {company_key_sql("jp_old")} = {company_key_sql("jp_new")}
                   AND lower(trim(coalesce(jp_old.title, ''))) = lower(trim(coalesce(jp_new.title, '')))
@@ -369,6 +373,7 @@ class EarlybirdScoutAdapter:
                 match_source = EXCLUDED.match_source,
                 match_detail = EXCLUDED.match_detail,
                 updated_at = now()
+            WHERE job_match.user_action IS NULL
             """
         )
         result = conn.execute(
@@ -399,32 +404,26 @@ class EarlybirdScoutAdapter:
         keep_ids = [item["id"] for item in payload]
         if search.get("needs_backfill"):
             if is_sqlite(conn):
-                if keep_ids:
+                keep_set = set(keep_ids)
+                rows_to_check = conn.execute(
+                    text(
+                        """
+                        SELECT id, job_posting_id FROM job_match
+                        WHERE search_profile_id = :pid
+                          AND user_action IS NULL
+                          AND match_score IS NOT NULL
+                        """
+                    ),
+                    {"pid": search["id"]},
+                ).all()
+                stale_ids = [r[0] for r in rows_to_check if r[1] not in keep_set]
+                for start in range(0, len(stale_ids), 500):
                     conn.execute(
                         text(
-                            """
-                            UPDATE job_match
-                            SET match_score = NULL, updated_at = CURRENT_TIMESTAMP
-                            WHERE search_profile_id = :pid
-                              AND user_action IS NULL
-                              AND match_score IS NOT NULL
-                              AND job_posting_id NOT IN :ids
-                            """
+                            "UPDATE job_match SET match_score = NULL, updated_at = CURRENT_TIMESTAMP "
+                            "WHERE id IN :ids"
                         ).bindparams(bindparam("ids", expanding=True)),
-                        {"pid": search["id"], "ids": keep_ids},
-                    )
-                else:
-                    conn.execute(
-                        text(
-                            """
-                            UPDATE job_match
-                            SET match_score = NULL, updated_at = CURRENT_TIMESTAMP
-                            WHERE search_profile_id = :pid
-                              AND user_action IS NULL
-                              AND match_score IS NOT NULL
-                            """
-                        ),
-                        {"pid": search["id"]},
+                        {"ids": stale_ids[start : start + 500]},
                     )
             else:
                 conn.execute(
@@ -481,11 +480,6 @@ class EarlybirdScoutAdapter:
             ),
             {"rows": json.dumps(payload), "pid": search["id"]},
         )
-
-    def refresh_match_scores(
-        self, conn: Any, search: dict, rows: List[dict]
-    ) -> None:
-        self.reconcile_scores(conn, search, rows)
 
     def on_missing_resume(self, conn: Any, search: dict) -> None:
         return None

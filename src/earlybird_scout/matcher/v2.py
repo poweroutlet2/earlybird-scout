@@ -3,6 +3,7 @@
 Failures leave postings and backfills eligible for retry on the next pass.
 """
 
+import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -1059,7 +1060,7 @@ def _match_locked(search_ids, fast=False, skipped=False):
         )
         with engine.begin() as conn:
             pause_without_resume(conn, search)
-    searches = [s for s in searches if has_resume(search)]
+    searches = [s for s in searches if has_resume(s)]
     try:
         flag_changed_inputs(engine, searches)
     except Exception as exc:
@@ -1201,36 +1202,55 @@ def run_once(
     searches = [s for s in searches if has_resume(s)]
     if not searches:
         return {}
+    flag_changed_inputs(active_engine, searches)
     client = budgeted_client(active_engine, searches)
     counts: Dict[int, int] = {}
     for search in searches:
-        backfill = bool(search.get("needs_backfill"))
-        found, _, errors = retrieve(
-            active_engine, client, [search], backfill=backfill, index=index
-        )
-        if search["id"] in errors:
-            raise errors[search["id"]]
-        results = score_search(
-            active_engine,
-            client,
-            search,
-            backfill=backfill,
-            found=found[search["id"]],
-        )
-        with active_engine.begin() as conn:
-            written = insert_results(conn, search, results)
-            reconcile_scores(conn, search, results)
-            conn.execute(
-                text(
-                    f"INSERT INTO match_run({active_adapter.search_fk_col},backfill,matches) "
-                    "VALUES (:id,:b,:n)"
-                ),
-                dict(id=search["id"], b=backfill, n=written),
+        try:
+            backfill = bool(search.get("needs_backfill"))
+            found, _, errors = retrieve(
+                active_engine, client, [search], backfill=backfill, index=index
             )
-            if backfill:
-                active_adapter.clear_needs_backfill(
-                    conn, search["id"], search.get("search_revision", 0)
+            if search["id"] in errors:
+                raise errors[search["id"]]
+            results = score_search(
+                active_engine,
+                client,
+                search,
+                backfill=backfill,
+                found=found[search["id"]],
+            )
+            with active_engine.begin() as conn:
+                written = insert_results(conn, search, results)
+                reconcile_scores(conn, search, results)
+                conn.execute(
+                    text(
+                        f"INSERT INTO match_run({active_adapter.search_fk_col},backfill,matches) "
+                        "VALUES (:id,:b,:n)"
+                    ),
+                    dict(id=search["id"], b=backfill, n=written),
                 )
-        counts[search["id"]] = written
+                if backfill:
+                    active_adapter.clear_needs_backfill(
+                        conn, search["id"], search.get("search_revision", 0)
+                    )
+            counts[search["id"]] = written
+        except Exception:
+            log.exception("run_once failed for search %s", search["id"])
     active_adapter.on_matches_written(search_id=search_id)
     return counts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run semantic matching")
+    parser.add_argument("--profile-id", type=int, default=None)
+    args = parser.parse_args()
+    if args.profile_id is not None:
+        counts = run_once(helpers.get_engine_instance(), search_id=args.profile_id)
+        log.info("Match run complete: %s", json.dumps(counts))
+    else:
+        run()
+
+
+if __name__ == "__main__":
+    main()
